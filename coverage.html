@@ -1,0 +1,721 @@
+
+<!DOCTYPE html>
+<html>
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+		<title>idempipe: Go Coverage Report</title>
+		<style>
+			body {
+				background: black;
+				color: rgb(80, 80, 80);
+			}
+			body, pre, #legend span {
+				font-family: Menlo, monospace;
+				font-weight: bold;
+			}
+			#topbar {
+				background: black;
+				position: fixed;
+				top: 0; left: 0; right: 0;
+				height: 42px;
+				border-bottom: 1px solid rgb(80, 80, 80);
+			}
+			#content {
+				margin-top: 50px;
+			}
+			#nav, #legend {
+				float: left;
+				margin-left: 10px;
+			}
+			#legend {
+				margin-top: 12px;
+			}
+			#nav {
+				margin-top: 10px;
+			}
+			#legend span {
+				margin: 0 5px;
+			}
+			.cov0 { color: rgb(192, 0, 0) }
+.cov1 { color: rgb(128, 128, 128) }
+.cov2 { color: rgb(116, 140, 131) }
+.cov3 { color: rgb(104, 152, 134) }
+.cov4 { color: rgb(92, 164, 137) }
+.cov5 { color: rgb(80, 176, 140) }
+.cov6 { color: rgb(68, 188, 143) }
+.cov7 { color: rgb(56, 200, 146) }
+.cov8 { color: rgb(44, 212, 149) }
+.cov9 { color: rgb(32, 224, 152) }
+.cov10 { color: rgb(20, 236, 155) }
+
+		</style>
+	</head>
+	<body>
+		<div id="topbar">
+			<div id="nav">
+				<select id="files">
+				
+				<option value="file0">github.com/jjgmckenzie/idempipe/pipeline.go (99.1%)</option>
+				
+				</select>
+			</div>
+			<div id="legend">
+				<span>not tracked</span>
+			
+				<span class="cov0">no coverage</span>
+				<span class="cov1">low coverage</span>
+				<span class="cov2">*</span>
+				<span class="cov3">*</span>
+				<span class="cov4">*</span>
+				<span class="cov5">*</span>
+				<span class="cov6">*</span>
+				<span class="cov7">*</span>
+				<span class="cov8">*</span>
+				<span class="cov9">*</span>
+				<span class="cov10">high coverage</span>
+			
+			</div>
+		</div>
+		<div id="content">
+		
+		<pre class="file" id="file0" style="display: none">package idempipe
+
+import (
+        "context"
+        "errors"
+        "fmt"
+        "sort"
+        "strings"
+        "sync"
+        "time"
+)
+
+// ErrTaskSkipped indicates that a task did not execute because an upstream prerequisite failed or the context was cancelled.
+var ErrTaskSkipped = errors.New("task skipped due to prerequisite failure or cancellation")
+
+// ErrWaitTimeout indicates that waiting for a prerequisite's isComplete condition timed out.
+var ErrWaitTimeout = errors.New("timed out waiting for prerequisite isComplete condition")
+
+// Task represents a single unit of work in the pipeline.
+// Its fields are unexported and should only be set via NewTask.
+type Task struct {
+        name          string
+        prerequisites []*Task // Internal slice, copied during construction
+        function      func(ctx context.Context) error
+        retryStrategy func(err error, attempt int) error
+        isComplete    func() bool // Optional: Function to determine if the task is complete
+}
+
+// TaskOptions are the options for a task.
+// It is used to create a task with a custom name, prerequisites, function, retry strategy (optional),
+// and is complete (optional).
+// The retry strategy is an optional function that takes an error and an attempt number, and returns an error.
+// An error returned by the retry strategy indicates that the task should not be retried.
+// E.g. if the task is a network call, the retry strategy might be to sleep and retry up to 3 times.
+// Context cancellation is handled automatically by the pipeline, so the retry strategy does not need to handle it.
+// The is complete function is an optional function that returns true if the task is complete and should be skipped.
+// If skipped, the task is considered successfully completed (error is nil) for dependency purposes.
+type TaskOptions struct {
+        Name          string
+        Prerequisites []*Task
+        Function      func(ctx context.Context) error
+        RetryStrategy func(err error, attempt int) error
+        IsComplete    func() bool // Optional: If this returns true, the task is skipped.
+}
+
+// NewTask creates and validates a new Task.
+// It copies the provided prerequisites to prevent external modification.
+func NewTask(opts TaskOptions) *Task <span class="cov7" title="86">{
+        // Create a copy of the prerequisites slice to prevent external modification
+        prerequisitesCopy := make([]*Task, len(opts.Prerequisites))
+        if opts.Prerequisites != nil </span><span class="cov6" title="37">{
+                copy(prerequisitesCopy, opts.Prerequisites)
+        }</span>
+
+        <span class="cov7" title="86">return &amp;Task{
+                name:          opts.Name,
+                prerequisites: prerequisitesCopy, // Use the copy
+                function:      opts.Function,
+                retryStrategy: opts.RetryStrategy,
+                isComplete:    opts.IsComplete, // Assign the skip condition
+        }</span>
+}
+
+// String provides a simple string representation for the task, primarily for logging/debugging.
+func (task *Task) String() string <span class="cov10" title="345">{
+        return fmt.Sprintf("Task(%s)", task.name)
+}</span>
+
+// Options configure a new Pipeline.
+type Options struct {
+        // Name is an optional name for the pipeline, used in logging. Defaults to "Default".
+        Name string
+        // Logger is an optional logging function. If nil, logs will be printed to standard output.
+        Logger func(format string)
+        // Tasks is the list of all tasks that are part of this pipeline. This field is required.
+        // These tasks should be created using NewTask.
+        Tasks []*Task
+        // ConcurrencyLimit is the maximum number of tasks that can run concurrently.
+        // A value of 0 or less means no limit.
+        ConcurrencyLimit int
+        // DefaultRetryStrategy is an optional function that can be used to customize the default retry logic for all tasks within the pipeline.
+        // It should return an error if the task should not be retried.
+        // If nil, the default retry strategy will be used. (no retries)
+        // e.g. if the task is a network call, the retry strategy might be to sleep and retry up to 3 times.
+        // Context cancellation is handled automatically by the pipeline, so the retry strategy does not need to handle it.
+        DefaultRetryStrategy func(err error, attempt int) error
+        // MaximumRetryStrategyDepth is the maximum number of times RetryStrategy will be allowed to be called for a given task.
+        // If nil; the default maximum retries will be used. (1000 - arbitrary large number)
+        // For most use cases, this should not be overridden; the retry strategy should utilize a backoff strategy, or the task function should use a polling strategy.
+        // If you wish to deliberately allow infinite retries, set this to -1.
+        MaximumRetryStrategyDepth *int
+        // WaitForCompleteDuration is an optional duration. If set and &gt; 0, the pipeline will wait
+        // for a prerequisite's `isComplete` function to return true (after the prerequisite task function finishes)
+        // before starting a dependent task. It uses exponential backoff and times out after this duration.
+        WaitForCompleteDuration *time.Duration
+}
+
+// Pipeline manages the execution of a directed acyclic graph (DAG) of tasks.
+type Pipeline struct {
+        name                      string
+        tasks                     []*Task
+        logger                    func(format string)
+        concurrencyLimiter        chan struct{}
+        retryStrategy             func(err error, attempt int) error
+        maximumRetryStrategyDepth *int
+        waitForCompleteDuration   *time.Duration
+}
+
+// NewPipeline creates a new pipeline instance from the given options.
+// It validates the options, ensuring that tasks are provided.
+// It sets up default values for Name and Logger if they are not provided.
+func NewPipeline(opts Options) (*Pipeline, error) <span class="cov6" title="30">{
+        var pipelineName = "Default"
+        if opts.Name != "" </span><span class="cov1" title="1">{
+                pipelineName = opts.Name
+        }</span>
+        <span class="cov6" title="30">if opts.Tasks == nil </span><span class="cov1" title="1">{
+                return nil, fmt.Errorf("pipeline options must include all of the pipeline's tasks")
+        }</span>
+
+        <span class="cov6" title="29">if opts.Logger == nil </span><span class="cov6" title="29">{
+                opts.Logger = func(format string) </span><span class="cov9" title="332">{
+                        fmt.Print(format)
+                }</span>
+        }
+
+        <span class="cov6" title="29">var defaultRetryStrategy func(err error, attempt int) error
+        if opts.DefaultRetryStrategy != nil </span><span class="cov1" title="1">{
+                defaultRetryStrategy = opts.DefaultRetryStrategy
+        }</span> else<span class="cov6" title="28"> {
+                defaultRetryStrategy = func(err error, attempt int) error </span><span class="cov3" title="4">{
+                        return err
+                }</span>
+        }
+
+        <span class="cov6" title="29">var concurrencyLimiter chan struct{}
+        if opts.ConcurrencyLimit &gt; 0 </span><span class="cov2" title="2">{
+                concurrencyLimiter = make(chan struct{}, opts.ConcurrencyLimit)
+        }</span>
+        <span class="cov6" title="29">p := &amp;Pipeline{
+                name:                      pipelineName,
+                tasks:                     opts.Tasks,
+                logger:                    opts.Logger,
+                concurrencyLimiter:        concurrencyLimiter,
+                retryStrategy:             defaultRetryStrategy,
+                maximumRetryStrategyDepth: opts.MaximumRetryStrategyDepth,
+                waitForCompleteDuration:   opts.WaitForCompleteDuration,
+        }
+        return p, nil</span>
+}
+
+// log is an internal helper method for logging messages prefixed with the pipeline name and timestamp.
+func (p *Pipeline) log(format string, args ...any) <span class="cov9" title="332">{
+        p.logger(fmt.Sprintf("%s [Pipeline %s] %s\n", time.Now().UTC().Format("2006/01/02 15:04:05.000 MST"), p.name, fmt.Sprintf(format, args...)))
+}</span>
+
+// Run executes the pipeline tasks respecting their prerequisites.
+// It runs tasks concurrently when possible. If any task fails, subsequent tasks
+// that depend on it (directly or indirectly) will be skipped.
+// The execution can be cancelled via the provided context.
+// It returns the first error encountered during execution, or nil if all tasks
+// completed successfully or were skipped due to upstream failures.
+// It also detects and reports circular prerequisites before starting execution.
+func (p *Pipeline) Run(ctx context.Context) error <span class="cov6" title="26">{
+        if err := detectCycles(p.tasks); err != nil </span><span class="cov3" title="4">{
+                return err
+        }</span>
+
+        <span class="cov5" title="22">runCtx, cancel := context.WithCancel(ctx)
+        defer cancel()
+
+        var wg sync.WaitGroup
+        doneChans := make(map[*Task]chan error, len(p.tasks))
+        for _, s := range p.tasks </span><span class="cov7" title="62">{
+                doneChans[s] = make(chan error, 1)
+        }</span>
+
+        <span class="cov5" title="22">var taskErrorsMu sync.Mutex
+        taskErrors := make(map[*Task]error, len(p.tasks))
+
+        p.log("Starting pipeline execution...")
+        for _, task := range p.tasks </span><span class="cov7" title="62">{
+                wg.Add(1)
+                go p.executeTask(runCtx, task, doneChans, &amp;taskErrorsMu, taskErrors, &amp;wg)
+        }</span>
+
+        <span class="cov5" title="22">return p.processPipelineResults(ctx, cancel, &amp;wg, taskErrors, &amp;taskErrorsMu)</span>
+}
+
+// processPipelineResults waits for all tasks to complete or for external cancellation,
+// logs the outcome, and returns the final pipeline error.
+func (p *Pipeline) processPipelineResults(
+        ctx context.Context,
+        cancel context.CancelFunc,
+        wg *sync.WaitGroup,
+        taskErrors map[*Task]error,
+        taskErrorsMu *sync.Mutex,
+) error <span class="cov5" title="22">{
+        waitDone := make(chan struct{})
+        go func() </span><span class="cov5" title="22">{
+                wg.Wait()
+                close(waitDone)
+        }</span>()
+
+        <span class="cov5" title="22">select </span>{
+        case &lt;-ctx.Done():<span class="cov3" title="6">
+                p.log("External context cancelled. Waiting for tasks to finish...")
+                cancel()
+                &lt;-waitDone
+                p.log("Tasks finished after cancellation signal.")
+                return ctx.Err()</span>
+
+        case &lt;-waitDone:<span class="cov5" title="16">
+                taskErrorsMu.Lock()
+                actualErrors := make(map[*Task]error)
+                var firstError error // Keep track of the first actual error
+                for task, err := range taskErrors </span><span class="cov6" title="33">{
+                        if err != nil &amp;&amp; !errors.Is(err, ErrTaskSkipped) </span><span class="cov4" title="13">{
+                                actualErrors[task] = err
+                                if firstError == nil </span><span class="cov4" title="9">{ // Grab the first error encountered
+                                        firstError = err
+                                }</span>
+                        }
+                }
+                <span class="cov5" title="16">taskErrorsMu.Unlock()
+
+                if len(actualErrors) &gt; 0 </span><span class="cov4" title="9">{
+                        p.log("Completed with %d error(s):", len(actualErrors))
+                        for task, err := range actualErrors </span><span class="cov4" title="13">{
+                                p.log("  - Task %s: %v", task, err)
+                        }</span>
+
+                        // Wrap the first encountered error so errors.Is works
+                        <span class="cov4" title="9">return fmt.Errorf("pipeline %q failed with %d error(s), first error: %w", p.name, len(actualErrors), firstError)</span>
+                }
+
+                <span class="cov3" title="7">p.log("All tasks completed successfully.")
+                return nil</span>
+        }
+}
+
+// runTaskWithRetry contains the core logic for executing a task's function,
+// handling context cancellation checks immediately after execution, and managing retries.
+func (p *Pipeline) runTaskWithRetry(
+        runCtx context.Context,
+        task *Task,
+        taskErrorsMu *sync.Mutex,
+        taskErrors map[*Task]error,
+) <span class="cov6" title="32">{
+        var attempt int
+        for </span><span class="cov6" title="45">{
+                select </span>{
+                case &lt;-runCtx.Done():<span class="cov1" title="1">
+                        p.recordSkipError(task, runCtx.Err(), taskErrorsMu, taskErrors)
+                        return</span>
+                default:<span class="cov6" title="44"></span>
+                }
+
+                <span class="cov6" title="44">taskExecError := p.runTaskFunction(runCtx, task)
+
+                if errors.Is(taskExecError, context.Canceled) </span><span class="cov2" title="2">{
+                        p.recordSkipError(task, taskExecError, taskErrorsMu, taskErrors)
+                        return
+                }</span>
+
+                <span class="cov6" title="42">if taskExecError == nil </span><span class="cov5" title="22">{
+                        p.recordTaskResult(task, nil, taskErrorsMu, taskErrors)
+                        return
+                }</span>
+
+                <span class="cov5" title="20">retryStrategy := task.retryStrategy
+                if retryStrategy == nil </span><span class="cov3" title="5">{
+                        retryStrategy = p.retryStrategy
+                }</span>
+
+                <span class="cov5" title="20">retryErr := retryStrategy(taskExecError, attempt)
+                if retryErr != nil </span><span class="cov3" title="6">{
+                        p.recordTaskResult(task, retryErr, taskErrorsMu, taskErrors)
+                        return
+                }</span>
+
+                <span class="cov5" title="14">if p.exceedsMaximumRetryDepth(attempt) </span><span class="cov1" title="1">{
+                        maxRetryErr := fmt.Errorf("%s maximum retry depth reached (attempt %d), final error: %w", task, attempt, taskExecError)
+                        p.recordTaskResult(task, maxRetryErr, taskErrorsMu, taskErrors)
+                        return
+                }</span>
+
+                <span class="cov4" title="13">attempt++
+                p.log("%s: Retrying (attempt %d) after error: %v", task, attempt, taskExecError)</span>
+        }
+}
+
+// executeTask handles the setup for a single task's execution, including prerequisite waiting,
+// context checks before execution, concurrency limiting, and finally calls runTaskWithRetry.
+func (p *Pipeline) executeTask(
+        runCtx context.Context,
+        task *Task,
+        doneChans map[*Task]chan error,
+        taskErrorsMu *sync.Mutex,
+        taskErrors map[*Task]error,
+        wg *sync.WaitGroup,
+) <span class="cov7" title="62">{
+        defer wg.Done()
+        defer close(doneChans[task])
+
+        if task.isComplete != nil &amp;&amp; task.isComplete() </span><span class="cov1" title="1">{
+                p.log("%s: Skipping due to skip condition.", task)
+                taskErrorsMu.Lock()
+                taskErrors[task] = nil
+                taskErrorsMu.Unlock()
+                return
+        }</span>
+
+        <span class="cov7" title="61">prereqErr := p.waitForPrerequisites(runCtx, task, doneChans, taskErrorsMu, taskErrors)
+        if prereqErr != nil </span><span class="cov6" title="27">{
+                p.recordTaskResult(task, prereqErr, taskErrorsMu, taskErrors)
+                p.recordSkipError(task, fmt.Errorf("task skipped due to prerequisite failure: %w", prereqErr), taskErrorsMu, taskErrors)
+                p.log("Task(%s): Skipping: %v", task.name, prereqErr)
+                doneChans[task] &lt;- ErrTaskSkipped
+                return
+        }</span>
+
+        <span class="cov6" title="34">if err := checkContextCancellation(runCtx); err != nil </span><span class="cov2" title="2">{
+                p.recordSkipError(task, err, taskErrorsMu, taskErrors)
+                return
+        }</span>
+
+        <span class="cov6" title="32">if p.concurrencyLimiter != nil </span><span class="cov3" title="7">{
+                select </span>{
+                case p.concurrencyLimiter &lt;- struct{}{}:<span class="cov3" title="7">
+                        defer func() </span><span class="cov3" title="7">{ &lt;-p.concurrencyLimiter }</span>()
+                case &lt;-runCtx.Done():<span class="cov0" title="0">
+                        p.recordSkipError(task, runCtx.Err(), taskErrorsMu, taskErrors)
+                        return</span>
+                }
+        }
+
+        <span class="cov6" title="32">p.runTaskWithRetry(runCtx, task, taskErrorsMu, taskErrors)</span>
+}
+
+// waitForPrerequisites waits for all prerequisites of a task to complete.
+// It returns an error if any prerequisite fails or if the context is cancelled.
+// If WaitForCompleteDuration is set, it also waits for the prerequisite's isComplete check after its function finishes.
+func (p *Pipeline) waitForPrerequisites(
+        runCtx context.Context,
+        task *Task,
+        doneChans map[*Task]chan error,
+        taskErrorsMu *sync.Mutex,
+        taskErrors map[*Task]error,
+) error <span class="cov7" title="61">{
+        var prerequisiteSkipError error
+        var cancelledWhileWaiting bool
+
+        for _, prerequisite := range task.prerequisites </span><span class="cov6" title="36">{
+                p.log("%s: Waiting for prerequisite %s function to finish...", task, prerequisite)
+                select </span>{
+                case &lt;-doneChans[prerequisite]:<span class="cov5" title="18">
+                        taskErrorsMu.Lock()
+                        prerequisiteErr := taskErrors[prerequisite]
+                        taskErrorsMu.Unlock()
+
+                        if prerequisiteErr != nil </span><span class="cov3" title="6">{
+                                if prerequisiteSkipError == nil </span><span class="cov3" title="6">{
+                                        prerequisiteSkipError = prerequisiteErr
+                                }</span>
+                                <span class="cov3" title="6">p.log("%s: Prerequisite %s did not complete successfully (%v).", task, prerequisite, prerequisiteErr)</span>
+                        } else<span class="cov4" title="12"> {
+                                p.log("%s: Prerequisite %s completed successfully.", task, prerequisite)
+
+                                // --- Wait for isComplete condition if configured --- //
+                                if p.waitForCompleteDuration != nil &amp;&amp; *p.waitForCompleteDuration &gt; 0 &amp;&amp; prerequisite.isComplete != nil </span><span class="cov3" title="4">{
+                                        p.log("%s: Waiting up to %v for prerequisite %s isComplete condition...", task, *p.waitForCompleteDuration, prerequisite)
+                                        waitCtx, waitCancel := context.WithTimeout(runCtx, *p.waitForCompleteDuration)
+
+                                        waitErr := p.waitWithBackoff(waitCtx, prerequisite)
+                                        waitCancel() // Ensure context is always cancelled
+
+                                        if waitErr != nil </span><span class="cov2" title="3">{
+                                                p.log("%s: Prerequisite %s failed isComplete wait: %v", task, prerequisite, waitErr)
+                                                if prerequisiteSkipError == nil </span><span class="cov2" title="3">{
+                                                        prerequisiteSkipError = waitErr
+                                                }</span>
+                                        }
+                                } else<span class="cov4" title="8"> {
+                                        p.log("%s: Prerequisite %s check complete (no wait configured or needed).", task, prerequisite)
+                                }</span>
+                                // --- End wait for isComplete condition --- //
+                        }
+                case &lt;-runCtx.Done():<span class="cov5" title="18">
+                        p.log("%s: Cancelled by context while waiting for prerequisite %s.", task, prerequisite)
+                        if prerequisiteSkipError == nil </span><span class="cov5" title="18">{
+                                prerequisiteSkipError = runCtx.Err()
+                        }</span>
+                        <span class="cov5" title="18">cancelledWhileWaiting = true</span>
+                }
+                <span class="cov6" title="36">if cancelledWhileWaiting </span><span class="cov5" title="18">{
+                        break</span>
+                }
+        }
+        <span class="cov7" title="61">return prerequisiteSkipError</span>
+}
+
+// waitWithBackoff waits for a task's isComplete condition with exponential backoff.
+func (p *Pipeline) waitWithBackoff(waitCtx context.Context, prerequisite *Task) error <span class="cov3" title="4">{
+        baseDelay := 100 * time.Millisecond
+        maxDelay := 1 * time.Second
+        currentDelay := baseDelay
+
+        for </span><span class="cov4" title="11">{
+                if prerequisite.isComplete() </span><span class="cov1" title="1">{
+                        p.log("Task %s isComplete returned true.", prerequisite)
+                        return nil // Condition met
+                }</span>
+
+                <span class="cov4" title="10">select </span>{
+                case &lt;-waitCtx.Done():<span class="cov2" title="3">
+                        if errors.Is(waitCtx.Err(), context.DeadlineExceeded) </span><span class="cov2" title="2">{
+                                return fmt.Errorf("%w for task %s", ErrWaitTimeout, prerequisite.name)
+                        }</span>
+                        <span class="cov1" title="1">return waitCtx.Err()</span> // Context cancelled for other reasons
+                case &lt;-time.After(currentDelay):<span class="cov3" title="7"></span>
+                        // Continue loop after delay
+                }
+
+                // Increase delay for next iteration
+                <span class="cov3" title="7">currentDelay *= 2
+                if currentDelay &gt; maxDelay </span><span class="cov2" title="2">{
+                        currentDelay = maxDelay
+                }</span>
+                <span class="cov3" title="7">p.log("Task %s isComplete returned false, waiting %v before next check...", prerequisite, currentDelay)</span>
+        }
+}
+
+// defaultMaximumRetryDepth is the default maximum number of retries to allow for a given task, preventing infinite retries.
+// If undefined in Options; the default maximum retries will be used. (1000 - arbitrary large number)
+var defaultMaximumRetryDepth = 1000
+
+// exceedsMaximumRetryDepth checks if the maximum retry depth has been exceeded.
+// If it has, it records the error and returns it.
+func (p *Pipeline) exceedsMaximumRetryDepth(attempt int) bool <span class="cov5" title="14">{
+        if p.maximumRetryStrategyDepth == nil </span><span class="cov3" title="6">{
+                return attempt &gt;= defaultMaximumRetryDepth
+        }</span>
+
+        <span class="cov4" title="8">if *p.maximumRetryStrategyDepth == -1 </span><span class="cov3" title="4">{
+                return false
+        }</span>
+
+        <span class="cov3" title="4">return attempt &gt;= *p.maximumRetryStrategyDepth</span>
+}
+
+// recordSkipError logs and records a skip error for a task.
+func (p *Pipeline) recordSkipError(
+        task *Task,
+        skipReason error,
+        taskErrorsMu *sync.Mutex,
+        taskErrors map[*Task]error,
+) <span class="cov6" title="32">{
+        skipErr := fmt.Errorf("%w: %v", ErrTaskSkipped, skipReason)
+        p.log("%s: Skipping: %v", task, skipErr)
+        taskErrorsMu.Lock()
+        if taskErrors[task] == nil </span><span class="cov3" title="5">{
+                taskErrors[task] = skipErr
+        }</span>
+        <span class="cov6" title="32">taskErrorsMu.Unlock()</span>
+}
+
+// checkContextCancellation checks if the context has been cancelled before starting the task.
+func checkContextCancellation(runCtx context.Context) error <span class="cov6" title="34">{
+        select </span>{
+        case &lt;-runCtx.Done():<span class="cov2" title="2">
+                return fmt.Errorf("%w: context cancelled", ErrTaskSkipped)</span>
+        default:<span class="cov6" title="32">
+                return nil</span>
+        }
+}
+
+// runTaskFunction executes the task's function and handles panics.
+// It returns the error from the function or a panic error.
+func (p *Pipeline) runTaskFunction(runCtx context.Context, task *Task) (taskExecError error) <span class="cov6" title="44">{
+        p.log("%s: Starting...", task)
+        defer func() </span><span class="cov6" title="44">{
+                if r := recover(); r != nil </span><span class="cov1" title="1">{
+                        taskExecError = fmt.Errorf("%s panicked: %v", task, r)
+                        p.log("%s: PANICKED: %v", task, r)
+                }</span>
+        }()
+        <span class="cov6" title="44">taskExecError = task.function(runCtx)
+        return taskExecError</span>
+}
+
+// recordTaskResult logs the task outcome and updates the shared error state.
+func (p *Pipeline) recordTaskResult(
+        task *Task,
+        taskExecError error,
+        taskErrorsMu *sync.Mutex,
+        taskErrors map[*Task]error,
+) <span class="cov7" title="56">{
+        taskErrorsMu.Lock()
+        if taskExecError != nil </span><span class="cov6" title="34">{
+                p.log("%s: Failed: %v", task, taskExecError)
+                taskErrors[task] = taskExecError
+        }</span> else<span class="cov5" title="22"> {
+                p.log("%s: Completed", task)
+                taskErrors[task] = nil
+        }</span>
+        <span class="cov7" title="56">taskErrorsMu.Unlock()</span>
+}
+
+// visitState represents the state of a node during cycle detection DFS.
+type visitState int
+
+const (
+        // unvisited indicates a node has not been visited yet.
+        unvisited visitState = iota
+        // visiting indicates a node is currently being visited (in the current recursion stack).
+        visiting
+        // visited indicates a node and all its descendants have been fully visited.
+        visited
+)
+
+// detectCycles checks for circular prerequisites among the tasks using Depth First Search.
+// It returns an error describing the cycle if one is found, otherwise nil.
+// It also checks if all declared prerequisites exist within the provided tasks list.
+// It also checks if all tasks have a name and a function.
+func detectCycles(tasks []*Task) error <span class="cov6" title="29">{
+        state := make(map[*Task]visitState)
+        for _, task := range tasks </span><span class="cov7" title="76">{
+                if task == nil </span><span class="cov1" title="1">{
+                        return errors.New("pipeline contains a nil task entry")
+                }</span>
+                <span class="cov7" title="75">if task.name == "" </span><span class="cov1" title="1">{
+                        // Identify the task more effectively in the error message if possible.
+                        // Since the name is empty, we might not have much context.
+                        return errors.New("pipeline contains a task with an empty name")
+                }</span>
+                <span class="cov7" title="74">if task.function == nil </span><span class="cov1" title="1">{
+                        return fmt.Errorf("task %q is missing a function", task.name)
+                }</span>
+                <span class="cov7" title="73">state[task] = unvisited</span>
+        }
+
+        <span class="cov6" title="26">for _, task := range tasks </span><span class="cov7" title="66">{
+                if state[task] == unvisited </span><span class="cov7" title="66">{
+                        var path []*Task
+                        if err := dfsVisit(task, state, path); err != nil </span><span class="cov3" title="4">{
+                                return err
+                        }</span>
+                }
+        }
+        <span class="cov5" title="22">return nil</span>
+}
+
+// dfsVisit is a helper function for detectCycles that performs the DFS traversal.
+// It updates the state of visited nodes and detects cycles.
+// path keeps track of the nodes in the current recursion stack to identify the cycle path.
+func dfsVisit(task *Task, state map[*Task]visitState, path []*Task) error <span class="cov7" title="69">{
+        state[task] = visiting
+        path = append(path, task)
+
+        for _, prerequisite := range task.prerequisites </span><span class="cov6" title="43">{
+                if prerequisite == nil </span><span class="cov1" title="1">{
+                        return fmt.Errorf("task %q has a nil prerequisite entry", task.name)
+                }</span>
+
+                <span class="cov6" title="42">if _, ok := state[prerequisite]; !ok </span><span class="cov1" title="1">{
+                        return fmt.Errorf("prerequisite %q for task %q not found in the defined tasks", prerequisite.name, task.name)
+                }</span>
+
+                <span class="cov6" title="41">switch state[prerequisite] </span>{
+                case visiting:<span class="cov2" title="2">
+                        cyclePathStr := buildCyclePathString(path, prerequisite)
+                        return fmt.Errorf("circular prerequisite detected: %s", cyclePathStr)</span>
+                case unvisited:<span class="cov2" title="3">
+                        if err := dfsVisit(prerequisite, state, path); err != nil </span><span class="cov2" title="3">{
+                                return err
+                        }</span>
+                case visited:<span class="cov6" title="36"></span>
+                }
+        }
+
+        <span class="cov7" title="62">state[task] = visited
+        return nil</span>
+}
+
+// buildCyclePathString constructs a string representation of the detected cycle path.
+// It sorts the nodes in the cycle alphabetically for consistent output.
+func buildCyclePathString(path []*Task, cycleStartNode *Task) string <span class="cov2" title="3">{
+        startIndex := -1
+        for i, node := range path </span><span class="cov3" title="4">{
+                if node == cycleStartNode </span><span class="cov2" title="2">{
+                        startIndex = i
+                        break</span>
+                }
+        }
+        <span class="cov2" title="3">if startIndex == -1 </span><span class="cov1" title="1">{
+                return "[internal error building cycle path: start node not found in path]"
+        }</span>
+        <span class="cov2" title="2">cycleNodes := path[startIndex:]
+        sort.Slice(cycleNodes, func(i, j int) bool </span><span class="cov3" title="4">{
+                return cycleNodes[i].name &lt; cycleNodes[j].name
+        }</span>)
+        <span class="cov2" title="2">var parts []string
+        for _, node := range cycleNodes </span><span class="cov3" title="5">{
+                parts = append(parts, node.name)
+        }</span>
+        <span class="cov2" title="2">cyclePathStr := strings.Join(parts, " -&gt; ") + " -&gt; " + cycleStartNode.name
+        return cyclePathStr</span>
+}
+</pre>
+		
+		</div>
+	</body>
+	<script>
+	(function() {
+		var files = document.getElementById('files');
+		var visible;
+		files.addEventListener('change', onChange, false);
+		function select(part) {
+			if (visible)
+				visible.style.display = 'none';
+			visible = document.getElementById(part);
+			if (!visible)
+				return;
+			files.value = part;
+			visible.style.display = 'block';
+			location.hash = part;
+		}
+		function onChange() {
+			select(files.value);
+			window.scrollTo(0, 0);
+		}
+		if (location.hash != "") {
+			select(location.hash.substr(1));
+		}
+		if (!visible) {
+			select("file0");
+		}
+	})();
+	</script>
+</html>
